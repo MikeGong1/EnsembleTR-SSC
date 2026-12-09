@@ -5,7 +5,7 @@ from ensembletr import vcfio
 
 
 def clusters(entries):
-    records = [NS(vcf_type=caller, pos=start, motif=motif, cyvcf2_record=NS(end=end))
+    records = [NS(vcf_type=caller, pos=start, motif=motif, end=end)
                for caller, start, end, motif in entries]
 
     class Cluster:

@@ -147,7 +147,7 @@ class Readers:
                 window = []
                 end = -1
             chrom = record.cyvcf2_record.CHROM
-            end = max(end, record.cyvcf2_record.end)
+            end = max(end, record.end)
             window.append(record)
         if window:
             yield from self._cluster_window(window)
@@ -161,11 +161,11 @@ class Readers:
                 right = window[j]
                 if left.vcf_type == right.vcf_type:
                     continue
-                if max(left.pos, right.pos) > min(left.cyvcf2_record.end, right.cyvcf2_record.end):
+                if max(left.pos, right.pos) > min(left.end, right.end):
                     continue
                 if not ensembleutils.MotifEquality(left.motif, right.motif)[0]:
                     continue
-                exact = (left.pos, left.cyvcf2_record.end) == (right.pos, right.cyvcf2_record.end)
+                exact = (left.pos, left.end) == (right.pos, right.end)
                 candidates[i, right.vcf_type].append((exact, j))
                 candidates[j, left.vcf_type].append((exact, i))
 
