@@ -13,16 +13,21 @@ class Unresolved(ValueError):
     """Cannot repair this target without leaving the requested scope."""
 
 
+IUPAC_ALPHABET = frozenset("ACGTRYSWKMBDHVN")
+
+
+def valid_motif(motif):
+    return bool(motif) and all(base in IUPAC_ALPHABET for base in motif.upper())
+
+
 @lru_cache(maxsize=4096)
-def canonical_motif(motif):
-    """Canonical rotation on either strand; retain literal IUPAC ambiguity."""
-    motif = motif.upper()
-    alphabet = "ACGTRYSWKMBDHVN"
-    if not motif or any(base not in alphabet for base in motif):
-        return None
-    complement = str.maketrans(alphabet, "TGCAYRSWMKVHDBN")
-    reverse = motif.translate(complement)[::-1]
-    return min(s[i:] + s[:i] for s in (motif, reverse) for i in range(len(s)))
+def motif_match(left, right):
+    """Use the upstream v1.0.1 IUPAC-aware motif comparison and mutual RU."""
+    from .utils import MotifEquality
+
+    if not valid_motif(left) or not valid_motif(right):
+        return False, None
+    return MotifEquality(left.upper(), right.upper())
 
 
 @dataclass(frozen=True)
@@ -44,13 +49,13 @@ class Row:
 
     @property
     def key(self):
-        """Exact CHROM/START/END/canonical RU; inconsistent rows stay untouched."""
+        """Exact CHROM/START/END and original RU; inconsistent rows stay untouched."""
         try:
             start, end = int(self.info["START"]), int(self.info["END"])
-            motif = canonical_motif(self.info["RU"])
+            motif = self.info["RU"].upper()
         except (KeyError, ValueError):
             return None
-        if (start, end) != (self.pos, self.end) or motif is None:
+        if (start, end) != (self.pos, self.end) or not valid_motif(motif):
             return None
         return self.chrom, start, end, motif
 
@@ -77,23 +82,49 @@ def position_blocks(lines):
         yield group
 
 
+def motif_groups(block):
+    """First-fit grouping at identical coordinates, using the official mutual RU.
+
+    Compatibility with an ambiguous motif is not transitive: do not use
+    connected components that would merge incompatible concrete motifs.
+    """
+    groups = []
+    for i, row in enumerate(block):
+        key = row.key
+        if key is None:
+            continue
+        coords, motif = key[:3], key[3]
+        for j, (group_coords, group_motif, indices) in enumerate(groups):
+            if coords != group_coords:
+                continue
+            equal, mutual = motif_match(motif, group_motif)
+            if equal:
+                indices.append(i)
+                groups[j] = (coords, mutual, indices)
+                break
+        else:
+            groups.append((coords, motif, [i]))
+    return groups
+
+
 def repair_records(lines, output, audit, repair):
-    """Replace only duplicated exact keys; copy every other row verbatim."""
+    """Repair identical-coordinate compatible motifs; preserve non-target rows."""
     audit.write("CHROM\tSTART\tEND\tRU\tOLD_N\tNEW_N\tSTATUS\tREASON\n")
     for block in position_blocks(lines):
-        by_key = {}
-        for i, row in enumerate(block):
-            if row.key is not None:
-                by_key.setdefault(row.key, []).append(i)
+        groups = motif_groups(block)
         replacements = {}
-        for key, indices in by_key.items():
+        for j, (coords, motif, indices) in enumerate(groups):
             if len(indices) < 2:
                 continue
             old = [block[i] for i in indices]
-            chrom, start, end, motif = key
+            chrom, start, end = coords
+            # First-fit allocation also applies to ambiguous raw source motifs:
+            # do not reuse a source in multiple targets at the same coordinates.
+            earlier = tuple(m for c, m, _ in groups[:j] if c == coords)
             try:
-                new = [Row.parse(line) for line in repair(old)]
-                if any(r.key != key for r in new):
+                new = [Row.parse(line) for line in repair(old, motif, earlier)]
+                if any(r.key is None or r.key[:3] != coords
+                       or not motif_match(r.key[3], motif)[0] for r in new):
                     raise Unresolved("replacement changes the target locus identity")
                 if [r.line for r in new] == [r.line for r in old]:
                     status, reason = "retained", "regrouped records identical to baseline"
@@ -140,11 +171,10 @@ def add_counts(line, count_fields, sample_count):
     return "\t".join(fields) + "\n"
 
 
-def repair_component(old, readers, samples, fasta, count_fields):
+def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=()):
     from . import recordcluster, vcfio
 
-    key = old[0].key
-    chrom, start, end, motif = key
+    chrom, start, end = old[0].key[:3]
     records = []
     for reader, vcftype in readers:
         for raw in reader(f"{chrom}:{max(1, start - 1)}-{end + 1}"):
@@ -152,7 +182,9 @@ def repair_component(old, readers, samples, fasta, count_fields):
             if raw.CHROM != chrom or raw.POS not in (start - 1, start):
                 continue
             r = recordcluster.RecordObj(raw, vcftype, reader.samples)
-            if (r.pos, r.end, canonical_motif(r.motif)) == (start, end, motif):
+            if ((r.pos, r.end) == (start, end)
+                    and motif_match(r.motif, motif)[0]
+                    and not any(motif_match(r.motif, previous)[0] for previous in earlier)):
                 records.append(r)
     if not records:
         raise Unresolved("no exact-key source records")
@@ -228,10 +260,10 @@ def run(args, fasta):
                 data_tmp, audit_tmp = Path(tmp) / "result.vcf", Path(tmp) / "audit.tsv"
                 with data_tmp.open("w", encoding="utf-8", newline="") as output, audit_tmp.open("w", encoding="utf-8", newline="") as log:
                     output.writelines(header)
-                    output.write('##EnsembleTR_overlap_repair="Exact duplicate CHROM/START/END/canonical RU only; unchanged data lines retained; new NCOPY is GT-selected length/PERIOD"\n')
+                    output.write('##EnsembleTR_overlap_repair="Identical CHROM/START/END and IUPAC-compatible RU only; unchanged data lines retained; new NCOPY is GT-selected length/PERIOD"\n')
                     output.write(line)
                     repair_records(source, output, log,
-                                   lambda old: repair_component(old, readers, samples, fasta, count_fields))
+                                   lambda old, motif, earlier: repair_component(old, readers, samples, fasta, count_fields, motif, earlier))
                 # Link completed files without overwriting existing outputs.
                 os.link(audit_tmp, audit)
                 try:

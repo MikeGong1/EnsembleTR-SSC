@@ -14,7 +14,7 @@ Type `ensembletr --help`. You should see the help message appear.
 
 ## Usage
 
-### Exact duplicate-locus repair (preserve the original result)
+### Duplicate-locus repair (preserve the original result)
 
 Use the original, position-sorted EnsembleTR VCF as the baseline, together with the
 same indexed caller VCFs and FASTA that produced it.
@@ -25,17 +25,21 @@ EnsembleTR --baseline-vcf original.vcf.gz \
   --ref ref.fa --out overlap_repaired.vcf
 ```
 
-Only repeated locus identities (same CHROM, START, END and canonical RU) are
-eligible. Canonicalization compares rotations on both strands, ignores case,
-and retains literal IUPAC ambiguity codes rather than treating all compatible
-ambiguous motifs as identical. INFO coordinates must agree with the VCF REF
-span. REF/ALT strings and GT need not be identical between duplicate rows.
-Partial overlaps, different endpoints, different canonical motifs, and nearby
+Only records with identical CHROM, START and END and compatible RU are
+eligible. Motif matching calls the upstream v1.0.1 MotifEquality function,
+including rotations, reverse complements and IUPAC ambiguity codes. For
+example, AS matches AC or AG, but AC and AG remain incompatible. Groups
+are formed in baseline order using the first compatible group and its
+updated mutual motif, not transitive connected components. INFO coordinates
+must agree with the VCF REF span. REF/ALT strings and GT need not be identical.
+Partial overlaps, different endpoints, incompatible motifs, and nearby
 records alone are not repair targets. All non-target data lines are copied
 verbatim, preserving sample and record order.
 
-For each duplicated identity, retrieve original caller records with the same
-effective coordinates and canonical motif (accounting for EH/adVNTR anchors).
+For each duplicate group, retrieve original caller records with identical
+effective coordinates (accounting for EH/adVNTR anchors) and a motif compatible
+with the group's mutual RU. An ambiguous source matching multiple groups is
+assigned to the first compatible group in baseline order, not reused.
 Do not absorb nearby records of a different identity into that target.
 Regroup these records with the existing original-style motif grouping and
 consensus resolver, retaining at most one record per caller in each group.
@@ -44,7 +48,7 @@ mandatory decrease in record count is required. If a baseline caller has no
 matching source at the exact identity, retain the target rather than silently
 lose that caller's evidence. Processing errors or a replacement that changes
 the target identity also retain the original rows. The existing
-`<out>.overlap_audit.tsv` reports each duplicate target, including canonical RU.
+`<out>.overlap_audit.tsv` reports each duplicate target, including the mutual RU.
 Neither the original VCF nor an existing output file is overwritten.
 Original downstream filtering is not reapplied automatically to regrouped rows.
 

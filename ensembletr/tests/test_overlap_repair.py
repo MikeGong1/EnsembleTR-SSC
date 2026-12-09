@@ -21,13 +21,49 @@ def source(caller, pos, end, motif="AG", raw_pos=None):
               cyvcf2_record=NS(POS=pos if raw_pos is None else raw_pos, CHROM="chr1"))
 
 
-def test_canonical_motif_rotations_reverse_complement_and_ambiguity():
-    assert {repair.canonical_motif(m) for m in ("AG", "GA", "CT", "TC", "ag")} == {"AG"}
-    assert repair.canonical_motif("TG") == "AC"
-    assert repair.canonical_motif("AR") == repair.canonical_motif("YT")
-    assert repair.canonical_motif("AN") != repair.canonical_motif("AG")
-    assert repair.canonical_motif("AG") != repair.canonical_motif("AC")
-    assert repair.canonical_motif("1") is None
+@pytest.mark.parametrize("a,b,expected", [
+    ("AG", "GA", True), ("AG", "CT", True), ("AG", "TC", True),
+    ("ag", "AG", True), ("TG", "AC", True), ("AS", "AC", True),
+    ("AS", "AG", True), ("AS", "GT", True), ("AN", "AG", True),
+    ("AR", "YT", True), ("AC", "AG", False), ("AG", "AGAG", False),
+    ("1", "AG", False),
+])
+def test_matches_upstream_iupac_motifs(a, b, expected):
+    assert repair.motif_match(a, b)[0] == expected
+    if repair.valid_motif(a) and repair.valid_motif(b):
+        from ensembletr.utils import MotifEquality
+        assert repair.motif_match(a, b) == MotifEquality(a.upper(), b.upper())
+
+
+@pytest.mark.parametrize("concrete", ["AC", "AG"])
+def test_ambiguous_baseline_motif_is_duplicate(concrete):
+    a, b = line(10, 15, motif="AS"), line(10, 15, motif=concrete)
+    other = line(10, 16, motif=concrete)
+    combined = line(10, 15, "0|1|0|1", concrete)
+    out, audit = io.StringIO(), io.StringIO()
+    calls = []
+
+    def merge(old, motif, earlier):
+        calls.append(([r.line for r in old], motif))
+        return [combined]
+
+    repair.repair_records([a, b, other], out, audit, merge)
+    assert calls == [([a, b], concrete)]
+    assert out.getvalue() == combined + other
+
+
+def test_no_transitive_merging_through_iupac():
+    a, b, c = line(10, 15, motif="AS"), line(10, 15, motif="AC"), line(10, 15, motif="AG")
+    out, audit = io.StringIO(), io.StringIO()
+    calls = []
+
+    def merge(old, motif, earlier):
+        calls.append(([r.line for r in old], motif))
+        return [b]
+
+    repair.repair_records([a, b, c], out, audit, merge)
+    assert calls == [([a, b], "AC")]
+    assert out.getvalue() == b + c
 
 
 def test_only_exact_duplicate_targets_and_non_targets_verbatim():
@@ -41,7 +77,7 @@ def test_only_exact_duplicate_targets_and_non_targets_verbatim():
     combined = line(10, 15, "0|1|0|1")
     called = []
 
-    def merge(old):
+    def merge(old, motif, earlier):
         called.append([r.line for r in old])
         return [combined]
 
@@ -56,7 +92,7 @@ def test_only_exact_duplicate_targets_and_non_targets_verbatim():
 def test_overlaps_without_duplicate_keys_not_reprocessed():
     data = [line(1, 5), line(5, 8), line(8, 11), line(12, 14), line(1, 6, chrom="chr2")]
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records(data, out, audit, lambda _: pytest.fail("not a duplicate target"))
+    repair.repair_records(data, out, audit, lambda *_: pytest.fail("not a duplicate target"))
     assert out.getvalue() == "".join(data)
     assert len(audit.getvalue().splitlines()) == 1
 
@@ -65,7 +101,7 @@ def test_distinct_duplicate_keys_at_same_position():
     a, b = line(10, 15), line(10, 15, motif="GA")
     c, d = line(10, 15, motif="AC"), line(10, 15, motif="TG")
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([a, c, b, d], out, audit, lambda old: [old[0].line])
+    repair.repair_records([a, c, b, d], out, audit, lambda old, *_: [old[0].line])
     assert out.getvalue() == a + c
     assert len(audit.getvalue().splitlines()) == 3
 
@@ -75,7 +111,7 @@ def test_distinct_duplicate_keys_at_same_position():
 def test_no_mandatory_record_count_reduction(replacement):
     a, b = line(10, 15), line(10, 15, "0|1|0|0")
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([a, b], out, audit, lambda _: replacement)
+    repair.repair_records([a, b], out, audit, lambda *_: replacement)
     assert out.getvalue() == "".join(replacement)
     assert f"\t2\t{len(replacement)}\trepaired\t" in audit.getvalue()
 
@@ -85,7 +121,7 @@ def test_changed_locus_identity_preserves_original_order(bad):
     a, b = line(10, 15), line(10, 15, "0|1|0|0")
     other = line(10, 16)
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([a, other, b], out, audit, lambda _: [bad])
+    repair.repair_records([a, other, b], out, audit, lambda *_: [bad])
     assert out.getvalue() == a + other + b
     assert "\t2\t2\tretained\t" in audit.getvalue()
 
@@ -133,17 +169,32 @@ def test_raw_sources_exact_key_only_and_eh_anchor(monkeypatch):
     old = rows(line(10, 15), line(10, 15, "0|1|0|0"))
     a, b = source(3, 10, 15), source(1, 10, 15, "TC", raw_pos=9)
     nearby = [source(3, 10, 16), source(3, 11, 14), source(2, 10, 15, "AC"), source(3, 9, 15)]
-    result = repair.repair_component(old, [(Reader([a] + nearby), 3), (Reader([b]), 1)], ["S"], None, set())
+    result = repair.repair_component(old, [(Reader([a] + nearby), 3), (Reader([b]), 1)], ["S"], None, set(), "AG")
     assert calls == [[b, a]]
-    assert len(result) == 1 and repair.Row.parse(result[0]).key == old[0].key
+    assert len(result) == 1
+    key = repair.Row.parse(result[0]).key
+    assert key[:3] == old[0].key[:3] and repair.motif_match(key[3], "AG")[0]
+
+
+def test_compatible_ambiguous_raw_source_and_earlier_group(monkeypatch):
+    calls = mock_resolver(monkeypatch)
+    old = rows(line(10, 15, "0|0|0|1", "AS"), line(10, 15, "0|1|0|0", "AC"))
+    a, b = source(3, 10, 15, "AS"), source(1, 10, 15, "AC", raw_pos=9)
+    other = source(2, 10, 15, "AG")
+    reader_args = [(Reader([a, other]), 3), (Reader([b]), 1)]
+    result = repair.repair_component(old, reader_args, ["S"], None, set(), "AC")
+    assert calls == [[b, a]]
+    assert len(result) == 1
+    with pytest.raises(repair.Unresolved, match="missing exact-key source"):
+        repair.repair_component(old, reader_args, ["S"], None, set(), "AC", ("AG",))
 
 
 def test_missing_baseline_caller_source_retains_target(monkeypatch):
     calls = mock_resolver(monkeypatch)
     a, b = line(10, 15), line(10, 15, "0|1|0|0")
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([a, b], out, audit, lambda old:
-        repair.repair_component(old, [(Reader([source(3, 10, 15), source(1, 10, 14)]), 3)], ["S"], None, set()))
+    repair.repair_records([a, b], out, audit, lambda old, motif, earlier:
+        repair.repair_component(old, [(Reader([source(3, 10, 15), source(1, 10, 14)]), 3)], ["S"], None, set(), motif, earlier))
     assert not calls
     assert out.getvalue() == a + b
     assert "missing exact-key source" in audit.getvalue()
@@ -153,8 +204,8 @@ def test_no_source_records_retains_target(monkeypatch):
     mock_resolver(monkeypatch)
     a, b = line(10, 15), line(10, 15, "0|1|0|0")
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([a, b], out, audit, lambda old:
-        repair.repair_component(old, [(Reader([]), 3)], ["S"], None, set()))
+    repair.repair_records([a, b], out, audit, lambda old, motif, earlier:
+        repair.repair_component(old, [(Reader([]), 3)], ["S"], None, set(), motif, earlier))
     assert out.getvalue() == a + b
     assert "no exact-key source" in audit.getvalue()
 
