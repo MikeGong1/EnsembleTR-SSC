@@ -42,3 +42,19 @@ def test_no_bridge_and_iupac():
     assert sorted(i for g in groups for i in g) == [0, 1, 2]
     assert all(len(g) < 3 for g in groups)
     assert clusters([('G', 2, 5, 'CCG'), ('E', 3, 5, 'NGC')]) == [(0, 1)]
+
+
+def test_adjacent_closed_intervals_and_one_base_gap():
+    assert clusters([('H', 22, 55, 'AC'), ('G', 56, 67, 'CA')]) == [(0, 1)]
+    assert clusters([('G', 56, 67, 'CA'), ('H', 22, 55, 'AC')]) == [(1, 0)]
+    assert clusters([('H', 22, 55, 'AC'), ('G', 57, 67, 'CA')]) == [(0,), (1,)]
+    assert clusters([('H', 22, 55, 'AC'), ('G', 56, 67, 'AG')]) == [(0,), (1,)]
+    assert clusters([('G', 22, 55, 'AC'), ('G', 56, 67, 'CA')]) == [(0,), (1,)]
+
+
+def test_adjacent_competitors_stay_separate_and_do_not_bridge():
+    assert clusters([('G', 2, 5, 'AC'), ('E', 6, 9, 'AC'),
+                     ('G', 10, 12, 'AC')]) == [(0,), (1,), (2,)]
+    groups = clusters([('G', 2, 5, 'AC'), ('E', 6, 9, 'AC'), ('H', 10, 12, 'AC')])
+    assert all(len(group) < 3 for group in groups)
+    assert sorted(i for group in groups for i in group) == [0, 1, 2]

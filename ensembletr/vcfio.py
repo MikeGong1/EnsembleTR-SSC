@@ -51,6 +51,11 @@ class VCFWrapper:
         self.vcfreader = reader
         self.vcftype = vcftype
 
+def _has_intervening_bases(start, end):
+    """Closed, one-based intervals may touch without sharing a base."""
+    return start > end + 1
+
+
 class Readers:
     """
     Class to keep track of VCF readers being merged
@@ -142,7 +147,7 @@ class Readers:
         streams = (stream(first, wrapper) for first, wrapper in
                    zip(self.current_tr_records, self.vcfwrappers))
         for (_, pos), record in heapq.merge(*streams, key=lambda item: item[0]):
-            if window and (record.cyvcf2_record.CHROM != chrom or pos > end):
+            if window and (record.cyvcf2_record.CHROM != chrom or _has_intervening_bases(pos, end)):
                 yield from self._cluster_window(window)
                 window = []
                 end = -1
@@ -161,7 +166,7 @@ class Readers:
                 right = window[j]
                 if left.vcf_type == right.vcf_type:
                     continue
-                if max(left.pos, right.pos) > min(left.end, right.end):
+                if _has_intervening_bases(max(left.pos, right.pos), min(left.end, right.end)):
                     continue
                 if not ensembleutils.MotifEquality(left.motif, right.motif)[0]:
                     continue
