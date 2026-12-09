@@ -14,10 +14,40 @@ Type `ensembletr --help`. You should see the help message appear.
 
 ## Usage
 
-To run EnsembleTR, use the following command
+### Overlap-only repair (preserve the original result)
+
+Use the original, position-sorted EnsembleTR VCF as the baseline, together with the
+same indexed caller VCFs and FASTA that produced it.
+
+```bash
+EnsembleTR --baseline-vcf original.vcf.gz \
+  --vcfs gangstr.vcf.gz,hipstr.vcf.gz,eh.vcf.gz,advntr.vcf.gz \
+  --ref ref.fa --out overlap_repaired.vcf
+```
+
+Only components of overlapping original REF spans are eligible (adjacent but
+non-overlapping records alone do not qualify). Non-overlapping data lines and
+unchanged original loci are copied verbatim, in the original sample order.
+Within a component, source records must map uniquely to original METHODS slots,
+with compatible motifs and contained spans. Repairs must coalesce whole original
+loci, reduce the record count, and retain at most one record per caller per group.
+If the evidence is insufficient, the component is retained. A tab-delimited
+`<out>.overlap_audit.tsv` records the outcome of every overlap component.
+Neither the original VCF nor an existing output file is overwritten.
+
+The other sequence and genotype fixes apply to newly resolved rows only. Original
+rows retain their original REF, ALT, GT, NCOPY and all other fields, even if a
+legacy field differs from the repaired convention. The output header documents
+this. Use the intended baseline (e.g. already corrected fields if available).
+
+### Explicit whole-genome regrouping
+
+To run the full grouping algorithm on all inputs instead, opt in with
+`--full-regroup`:
+
 
 ```
-ensembletr --out output.vcf
+EnsembleTR --full-regroup --out output.vcf
            --ref ref.fa
            --vcfs vcf1.vcf,vcf2.vcf,...
 ```
