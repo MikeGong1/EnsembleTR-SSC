@@ -37,17 +37,13 @@ def main(args):
     writer = vcfio.Writer(args.out, readers.samples, " ".join(sys.argv))
 
     recnum = 0
-    while not readers.done:
-        rc_list = readers.getMergableCalls().RecordClusters
-        rc_list.sort(key=lambda x: x.first_pos)
-        for rc in rc_list:
-            num_vcfs = len([i for i in rc.vcf_types if i == True])
-            if not (num_vcfs == 1 and args.exclude_single):
-                recresolver = recordcluster.RecordResolver(rc)
-                if recresolver.Resolve():
-                    writer.WriteRecord(recresolver)
-            recnum += 1
-            readers.goToNext(rc.vcf_types)
+    for rc in readers.clusters():
+        num_vcfs = len([i for i in rc.vcf_types if i == True])
+        if not (num_vcfs == 1 and args.exclude_single):
+            recresolver = recordcluster.RecordResolver(rc)
+            if recresolver.Resolve():
+                writer.WriteRecord(recresolver)
+        recnum += 1
         if args.end_after != -1 and recnum >= args.end_after:
             break
     writer.Close()
