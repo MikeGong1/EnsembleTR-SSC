@@ -575,6 +575,12 @@ class RecordResolver:
 
         if self.ref is None:
             self.nocall = True 
+        # Use the same REF/ALT table as GT, including any flanking bases.
+        ncopy_by_gt = []
+        if self.ref is not None:
+            period = len(self.record_cluster.motif)
+            ncopy_by_gt = [str(round(len(seq) / period, 2)) for seq in [self.ref] + self.alts]
+
         # Now update other info. need all alts for this
         for sample in self.resolved_prealleles:
             self.empty_call[sample] = False
@@ -592,13 +598,13 @@ class RecordResolver:
                     if pa.allele_sequence == "":
                         self.empty_call[sample] = True
                         break
-                    GT_list.append(str(self.alts.index(pa.allele_sequence) + 1))
+                    allele_index = self.alts.index(pa.allele_sequence) + 1
                     GB_list.append(str(len(pa.allele_sequence) - len(self.ref)))
-                    NCOPY_list.append(str(pa.allele_ncopy))
                 else:
-                    GT_list.append('0')
+                    allele_index = 0
                     GB_list.append('0')
-                    NCOPY_list.append(str(pa.reference_ncopy))
+                GT_list.append(str(allele_index))
+                NCOPY_list.append(ncopy_by_gt[allele_index])
             if len(GT_list) == 0 or self.empty_call[sample]:
                 GT_list = ['.']
                 NCOPY_list = ['.']
