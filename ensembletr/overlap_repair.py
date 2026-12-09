@@ -1,5 +1,4 @@
 """Repair only overlapping records in an existing EnsembleTR VCF."""
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +9,7 @@ import tempfile
 
 
 class Unresolved(ValueError):
-    """Insufficient evidence to replace a baseline component."""
+    """Cannot repair this component without leaving the requested scope."""
 
 
 @dataclass(frozen=True)
@@ -54,77 +53,6 @@ def overlap_components(lines):
         yield group
 
 
-def match_sources(old, records, caller_index, motif_equal):
-    """Map each raw record to its unique original METHODS slot, or decline repair."""
-    slots = []
-    for i, row in enumerate(old):
-        bits = row.info.get("METHODS", "").split("|")
-        if (len(bits) != 4 or any(b not in ("0", "1") for b in bits)
-                or "1" not in bits or not row.info.get("RU")
-                or int(row.info.get("START", row.pos)) != row.pos
-                or int(row.info.get("END", row.end)) != row.end):
-            raise Unresolved("invalid baseline METHODS/RU/coordinates")
-        slots.extend((i, k) for k, b in enumerate(bits) if b == "1")
-    if Counter(caller_index(r) for r in records) != Counter(k for _, k in slots):
-        raise Unresolved("raw caller counts differ from baseline METHODS")
-    options = []
-    for r in records:
-        options.append([j for j, (i, k) in enumerate(slots)
-                        if k == caller_index(r) and old[i].pos <= r.pos
-                        and r.end <= old[i].end and motif_equal(r.motif, old[i].info["RU"])])
-
-    def solve(forbidden=None):
-        owners = {}
-
-        def visit(i, seen):
-            for j in options[i]:
-                if j in seen or forbidden == (i, j):
-                    continue
-                seen.add(j)
-                if j not in owners or visit(owners[j], seen):
-                    owners[j] = i
-                    return True
-            return False
-
-        for i in sorted(range(len(records)), key=lambda i: len(options[i])):
-            if not visit(i, set()):
-                return None
-        return {i: j for j, i in owners.items()}
-
-    match = solve()
-    if match is None:
-        raise Unresolved("cannot match raw records to baseline loci")
-    if any(solve((i, j)) is not None for i, j in match.items()):
-        raise Unresolved("ambiguous source-to-baseline assignment")
-    return {id(records[i]): slots[j][0] for i, j in match.items()}
-
-
-def coalesced_groups(old, groups, source_map):
-    """Only coalesce whole baseline rows; never split or redistribute them."""
-    owners, used = {}, set()
-    result = []
-    for gi, group in enumerate(groups):
-        indices = set()
-        callers = set()
-        for record in group.record_objs:
-            ident = id(record)
-            if ident in used or ident not in source_map or record.vcf_type in callers:
-                raise Unresolved("duplicate raw record or caller in candidate group")
-            used.add(ident)
-            callers.add(record.vcf_type)
-            i = source_map[ident]
-            if i in owners and owners[i] != gi:
-                raise Unresolved("candidate would split an original locus")
-            owners[i] = gi
-            indices.add(i)
-        result.append((group, indices))
-    if used != set(source_map) or set(owners) != set(range(len(old))):
-        raise Unresolved("candidate does not cover all original loci")
-    if len(groups) >= len(old):
-        raise Unresolved("no reduction in overlapping records")
-    return result
-
-
 def repair_records(lines, output, audit, repair):
     """Copy all unaffected data lines verbatim; audit every overlap component."""
     audit.write("CHROM\tSTART\tEND\tOLD_N\tNEW_N\tSTATUS\tREASON\n")
@@ -136,12 +64,13 @@ def repair_records(lines, output, audit, repair):
         chrom = old[0].chrom
         try:
             new = [Row.parse(line) for line in repair(old)]
-            if not new or len(new) >= len(old):
-                raise Unresolved("no reduction in overlapping records")
             if any(r.chrom != chrom or r.pos < start or r.end > end for r in new):
                 raise Unresolved("replacement extends beyond baseline overlap region")
             new.sort(key=lambda r: r.pos)
-            status, reason = "repaired", "whole baseline loci coalesced"
+            if [r.line for r in new] == [r.line for r in old]:
+                status, reason = "retained", "regrouped records identical to baseline"
+            else:
+                status, reason = "repaired", "local regrouping with original-style motif rules"
         except (Unresolved, ValueError, TypeError, KeyError, IndexError, SystemExit) as exc:
             new = old
             status, reason = "retained", str(exc) or type(exc).__name__
@@ -167,22 +96,20 @@ def add_counts(line, count_fields, sample_count):
                 raise Unresolved("replacement GT index out of bounds")
             counts[i] += 1
     an = sum(counts)
-    if not an:
-        raise Unresolved("replacement has no called alleles")
     info = []
     if "AN" in count_fields:
         info.append(f"AN={an}")
     if nalt and "AC" in count_fields:
         info.append("AC=" + ",".join(map(str, counts[1:])))
     if nalt and "AF" in count_fields:
-        info.append("AF=" + ",".join(format(c / an, ".8g") for c in counts[1:]))
+        info.append("AF=" + ",".join(format(c / an, ".8g") if an else "." for c in counts[1:]))
     if info:
         fields[7] += ";" + ";".join(info)
     return "\t".join(fields) + "\n"
 
 
 def repair_component(old, readers, samples, fasta, count_fields):
-    from . import recordcluster, utils, vcfio
+    from . import recordcluster, vcfio
 
     chrom, start, end = old[0].chrom, old[0].pos, max(r.end for r in old)
     records = []
@@ -195,8 +122,8 @@ def repair_component(old, readers, samples, fasta, count_fields):
                 raise Unresolved("raw record crosses baseline overlap boundary")
             records.append(r)
     records.sort(key=lambda r: r.cyvcf2_record.POS)
-    source_map = match_sources(old, records, lambda r: recordcluster.convert_type_to_idx[r.vcf_type],
-                               lambda a, b: utils.MotifEquality(a.upper(), b.upper())[0])
+    if not records:
+        raise Unresolved("no source records in baseline overlap region")
     reader = SimpleNamespace(samples=samples, ref_genome=fasta)
     groups, window, window_end = [], [], -1
     for r in records:
@@ -208,20 +135,16 @@ def repair_component(old, readers, samples, fasta, count_fields):
     if window:
         groups.extend(vcfio.Readers._cluster_window(reader, window))
     result = []
-    for group, indices in coalesced_groups(old, groups, source_map):
-        if len(indices) == 1:
-            result.append(old[next(iter(indices))].line)
-            continue
+    for group in groups:
         resolver = recordcluster.RecordResolver(group)
         if not resolver.Resolve() or resolver.nocall:
-            raise Unresolved("coalesced group has no resolved calls")
+            continue
         writer = vcfio.Writer.__new__(vcfio.Writer)
         writer.vcf_writer = io.StringIO()
         writer.WriteRecord(resolver)
         line = writer.vcf_writer.getvalue()
-        if not line:
-            raise Unresolved("coalesced group produced no VCF record")
-        result.append(add_counts(line, count_fields, len(samples)))
+        if line:
+            result.append(add_counts(line, count_fields, len(samples)))
     return result
 
 

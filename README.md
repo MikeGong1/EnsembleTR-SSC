@@ -26,14 +26,19 @@ EnsembleTR --baseline-vcf original.vcf.gz \
 ```
 
 Only components of overlapping original REF spans are eligible (adjacent but
-non-overlapping records alone do not qualify). Non-overlapping data lines and
-unchanged original loci are copied verbatim, in the original sample order.
-Within a component, source records must map uniquely to original METHODS slots,
-with compatible motifs and contained spans. Repairs must coalesce whole original
-loci, reduce the record count, and retain at most one record per caller per group.
-If the evidence is insufficient, the component is retained. A tab-delimited
-`<out>.overlap_audit.tsv` records the outcome of every overlap component.
+non-overlapping records alone do not qualify). Non-overlapping data lines are
+copied verbatim, in the original sample order. Within each component, raw
+caller records are regrouped by the original-style compatible-motif rules
+using complete local windows, with at most one record per caller in each group.
+No unique assignment to old METHODS slots, preservation of old groups, or
+decrease in the number of records is required. Each new group is resolved by
+the consensus algorithm, which skips groups without calls as in full regrouping.
+The region boundary is a scope guard: if an input record crosses it or a
+replacement would extend outside it, the original component is retained.
+Missing source records or processing errors are also reported without replacing
+the component. A tab-delimited `<out>.overlap_audit.tsv` records each outcome.
 Neither the original VCF nor an existing output file is overwritten.
+Original downstream filtering is not reapplied automatically to regrouped rows.
 
 The other sequence and genotype fixes apply to newly resolved rows only. Original
 rows retain their original REF, ALT, GT, NCOPY and all other fields, even if a
