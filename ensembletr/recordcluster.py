@@ -568,13 +568,15 @@ class RecordResolver:
         return self.resolved
    
     def update(self):
-        # First update alleles list
-        for sample in self.resolved_prealleles:
-            for pa in self.resolved_prealleles[sample]:
-                if pa.allele_sequence != self.ref:
-                    if pa.al_idx != 0 and pa.allele_sequence not in self.alts:
-                        if pa.allele_sequence != "":
-                            self.alts.append(pa.allele_sequence)
+        # Preserve first-seen ALT order, but only emit alleles used by a called GT.
+        used = {}
+        for sample, pair in self.resolved_prealleles.items():
+            self.empty_call[sample] = any(pa.al_idx != 0 and pa.allele_sequence == "" for pa in pair)
+            for pa in pair:
+                seq = pa.allele_sequence
+                if pa.al_idx != 0 and seq and seq != self.ref:
+                    used[seq] = used.get(seq, False) or not self.empty_call[sample]
+        self.alts = [seq for seq, called in used.items() if called]
 
         if not any(self.resolved_prealleles.values()):
             self.nocall = True
@@ -584,21 +586,18 @@ class RecordResolver:
 
         # Now update other info. need all alts for this
         for sample in self.resolved_prealleles:
-            self.empty_call[sample] = False
             self.sample_to_info[sample] = {}
             GT_list = []
             GB_list = []
             NCOPY_list = []
             Expanded = []
-            for pa in self.resolved_prealleles[sample]:
+            pair = self.resolved_prealleles[sample] if not self.empty_call[sample] else ()
+            for pa in pair:
                 if pa.exp_flag:
                     Expanded.append("1")
                 else:
                     Expanded.append("0")
                 if pa.al_idx != 0 and pa.allele_sequence != self.ref:
-                    if pa.allele_sequence == "":
-                        self.empty_call[sample] = True
-                        break
                     allele_index = self.alts.index(pa.allele_sequence) + 1
                     GB_list.append(str(len(pa.allele_sequence) - len(self.ref)))
                 else:
