@@ -44,10 +44,12 @@ Do not absorb nearby records of a different identity into that target.
 Regroup these records with the existing original-style motif grouping and
 consensus resolver, retaining at most one record per caller in each group.
 No unique assignment to old METHODS slots, preservation of old groups, or
-mandatory decrease in record count is required. If a baseline caller has no
-matching source at the exact identity, retain the target rather than silently
-lose that caller's evidence. Processing errors or a replacement that changes
-the target identity also retain the original rows. The existing
+mandatory decrease in record count is required. The set of callers in the
+baseline METHODS is not a condition for repair: resolve using the matching
+raw records, even when a baseline caller is absent or a new caller is present.
+If no matching raw records are found, retain the original rows. Processing
+errors or a replacement that changes the target identity also retain the
+original rows. The existing
 `<out>.overlap_audit.tsv` reports each duplicate target, including the mutual RU.
 Neither the original VCF nor an existing output file is overwritten.
 Original downstream filtering is not reapplied automatically to regrouped rows.

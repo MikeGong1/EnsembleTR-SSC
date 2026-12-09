@@ -144,7 +144,9 @@ def mock_resolver(monkeypatch):
     class Writer:
         def WriteRecord(self, resolver):
             r = resolver.records[0]
-            self.vcf_writer.write(line(r.pos, r.end, "0|1|0|1", r.motif))
+            callers = {record.vcf_type for record in resolver.records}
+            methods = "|".join(str(int(i in callers)) for i in range(4))
+            self.vcf_writer.write(line(r.pos, r.end, methods, r.motif))
 
     monkeypatch.setattr(ensembletr, "recordcluster", NS(
         RecordObj=lambda raw, *_: raw, RecordResolver=Resolver,
@@ -185,19 +187,32 @@ def test_compatible_ambiguous_raw_source_and_earlier_group(monkeypatch):
     result = repair.repair_component(old, reader_args, ["S"], None, set(), "AC")
     assert calls == [[b, a]]
     assert len(result) == 1
-    with pytest.raises(repair.Unresolved, match="missing exact-key source"):
-        repair.repair_component(old, reader_args, ["S"], None, set(), "AC", ("AG",))
+    result = repair.repair_component(old, reader_args, ["S"], None, set(), "AC", ("AG",))
+    assert calls == [[b, a], [b]]
+    assert len(result) == 1
+    assert repair.Row.parse(result[0]).info["METHODS"] == "0|1|0|0"
 
 
-def test_missing_baseline_caller_source_retains_target(monkeypatch):
+def test_missing_baseline_caller_does_not_block_repair(monkeypatch):
     calls = mock_resolver(monkeypatch)
     a, b = line(10, 15), line(10, 15, "0|1|0|0")
+    matching, different_end = source(3, 10, 15), source(1, 10, 14)
     out, audit = io.StringIO(), io.StringIO()
     repair.repair_records([a, b], out, audit, lambda old, motif, earlier:
-        repair.repair_component(old, [(Reader([source(3, 10, 15), source(1, 10, 14)]), 3)], ["S"], None, set(), motif, earlier))
-    assert not calls
-    assert out.getvalue() == a + b
-    assert "missing exact-key source" in audit.getvalue()
+        repair.repair_component(old, [(Reader([matching, different_end]), 3)], ["S"], None, set(), motif, earlier))
+    assert calls == [[matching]]
+    assert out.getvalue() == a
+    assert "\t2\t1\trepaired\t" in audit.getvalue()
+
+
+def test_repair_accepts_different_caller_set(monkeypatch):
+    calls = mock_resolver(monkeypatch)
+    old = rows(line(10, 15), line(10, 15, "0|1|0|0"))
+    hipstr = source(2, 10, 15)
+    result = repair.repair_component(old, [(Reader([hipstr]), 2)], ["S"], None, set(), "AG")
+    assert calls == [[hipstr]]
+    assert len(result) == 1
+    assert repair.Row.parse(result[0]).info["METHODS"] == "0|0|1|0"
 
 
 def test_no_source_records_retains_target(monkeypatch):

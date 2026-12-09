@@ -188,18 +188,6 @@ def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=
                 records.append(r)
     if not records:
         raise Unresolved("no exact-key source records")
-    # Do not silently lose caller evidence when an old row was formed from
-    # nonidentical input boundaries. This is a presence check, not a count
-    # comparison or unique mapping to the old rows.
-    required = set()
-    for row in old:
-        bits = row.info.get("METHODS", "").split("|")
-        if len(bits) != 4 or any(b not in ("0", "1") for b in bits):
-            raise Unresolved("invalid baseline METHODS")
-        required.update(i for i, bit in enumerate(bits) if bit == "1")
-    available = {recordcluster.convert_type_to_idx[r.vcf_type] for r in records}
-    if not required <= available:
-        raise Unresolved("missing exact-key source for a baseline caller")
     records.sort(key=lambda r: r.cyvcf2_record.POS)
     reader = SimpleNamespace(samples=samples, ref_genome=fasta)
     result = []
