@@ -5,8 +5,9 @@ import pytest
 from ensembletr import overlap_repair as repair
 
 
-def line(pos, end, methods="0|0|0|1", motif="AG", chrom="chr1", sample="0/0:0/0"):
-    return (f"{chrom}\t{pos}\t.\t{'A' * (end-pos+1)}\t.\t.\t.\t"
+def line(pos, end, methods="0|0|0|1", motif="AG", chrom="chr1", sample="0/0:0/0", ref=None):
+    ref = ref or "A" * (end - pos + 1)
+    return (f"{chrom}\t{pos}\t.\t{ref}\t.\t.\t.\t"
             f"START={pos};END={end};RU={motif};METHODS={methods}\tGT:GB\t{sample}\n")
 
 
@@ -14,19 +15,30 @@ def rows(*lines):
     return [repair.Row.parse(s) for s in lines]
 
 
-def source(caller, pos, end, motif="AG"):
+def source(caller, pos, end, motif="AG", raw_pos=None):
     return NS(vcf_type=caller, pos=pos, end=end, motif=motif,
-              cyvcf2_record=NS(POS=pos, CHROM="chr1"))
+              CHROM="chr1", POS=pos if raw_pos is None else raw_pos,
+              cyvcf2_record=NS(POS=pos if raw_pos is None else raw_pos, CHROM="chr1"))
 
 
-def test_overlap_not_adjacency_and_transitive():
-    data = [line(1, 5), line(5, 8), line(8, 11), line(12, 14), line(1, 6, chrom="chr2")]
-    assert [len(g) for g in repair.overlap_components(data)] == [3, 1, 1]
+def test_canonical_motif_rotations_reverse_complement_and_ambiguity():
+    assert {repair.canonical_motif(m) for m in ("AG", "GA", "CT", "TC", "ag")} == {"AG"}
+    assert repair.canonical_motif("TG") == "AC"
+    assert repair.canonical_motif("AR") == repair.canonical_motif("YT")
+    assert repair.canonical_motif("AN") != repair.canonical_motif("AG")
+    assert repair.canonical_motif("AG") != repair.canonical_motif("AC")
+    assert repair.canonical_motif("1") is None
 
 
-def test_nonoverlapping_lines_verbatim_and_only_target_replaced():
-    left, a, b, right = line(1, 2), line(10, 15), line(14, 18), line(19, 20)
-    combined = line(10, 18, "0|1|0|1")
+def test_only_exact_duplicate_targets_and_non_targets_verbatim():
+    left = line(1, 11)
+    a = line(10, 15, "0|0|0|1", "AG")
+    other_motif = line(10, 15, motif="AC")
+    other_end = line(10, 16)
+    b = line(10, 15, "0|1|0|0", "CT", ref="G" * 6)
+    partial, adjacent, gap = line(14, 18), line(19, 20), line(22, 25)
+    other_chrom = line(10, 15, chrom="chr2")
+    combined = line(10, 15, "0|1|0|1")
     called = []
 
     def merge(old):
@@ -34,30 +46,47 @@ def test_nonoverlapping_lines_verbatim_and_only_target_replaced():
         return [combined]
 
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([left, a, b, right], out, audit, merge)
+    repair.repair_records([left, a, other_motif, other_end, b, partial, adjacent, gap, other_chrom],
+                          out, audit, merge)
     assert called == [[a, b]]
-    assert out.getvalue() == left + combined + right
-    assert "\t2\t1\trepaired\t" in audit.getvalue()
+    assert out.getvalue() == left + combined + other_motif + other_end + partial + adjacent + gap + other_chrom
+    assert "\tAG\t2\t1\trepaired\t" in audit.getvalue()
 
 
-@pytest.mark.parametrize("replacement", [
-    [],
-    [line(10, 15, "0|1|0|1"), line(14, 18, "0|0|1|0")],
-    [line(10, 12), line(13, 15), line(16, 18)],
-])
-def test_regrouping_does_not_require_fewer_records(replacement):
-    left, a, b, right = line(1, 2), line(10, 15), line(14, 18), line(19, 20)
+def test_overlaps_without_duplicate_keys_not_reprocessed():
+    data = [line(1, 5), line(5, 8), line(8, 11), line(12, 14), line(1, 6, chrom="chr2")]
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([left, a, b, right], out, audit, lambda _: replacement)
-    assert out.getvalue() == left + "".join(replacement) + right
+    repair.repair_records(data, out, audit, lambda _: pytest.fail("not a duplicate target"))
+    assert out.getvalue() == "".join(data)
+    assert len(audit.getvalue().splitlines()) == 1
+
+
+def test_distinct_duplicate_keys_at_same_position():
+    a, b = line(10, 15), line(10, 15, motif="GA")
+    c, d = line(10, 15, motif="AC"), line(10, 15, motif="TG")
+    out, audit = io.StringIO(), io.StringIO()
+    repair.repair_records([a, c, b, d], out, audit, lambda old: [old[0].line])
+    assert out.getvalue() == a + c
+    assert len(audit.getvalue().splitlines()) == 3
+
+
+@pytest.mark.parametrize("replacement", [[], [line(10, 15, "0|1|0|1"), line(10, 15, "0|0|1|0")],
+                                        [line(10, 15)] * 3])
+def test_no_mandatory_record_count_reduction(replacement):
+    a, b = line(10, 15), line(10, 15, "0|1|0|0")
+    out, audit = io.StringIO(), io.StringIO()
+    repair.repair_records([a, b], out, audit, lambda _: replacement)
+    assert out.getvalue() == "".join(replacement)
     assert f"\t2\t{len(replacement)}\trepaired\t" in audit.getvalue()
 
 
-def test_out_of_scope_replacement_preserves_original():
-    a, b = line(10, 15), line(14, 18)
+@pytest.mark.parametrize("bad", [line(9, 15), line(10, 16), line(10, 15, motif="AC")])
+def test_changed_locus_identity_preserves_original_order(bad):
+    a, b = line(10, 15), line(10, 15, "0|1|0|0")
+    other = line(10, 16)
     out, audit = io.StringIO(), io.StringIO()
-    repair.repair_records([a, b], out, audit, lambda _: [line(9, 18)])
-    assert out.getvalue() == a + b
+    repair.repair_records([a, other, b], out, audit, lambda _: [bad])
+    assert out.getvalue() == a + other + b
     assert "\t2\t2\tretained\t" in audit.getvalue()
 
 
@@ -66,11 +95,11 @@ def mock_resolver(monkeypatch):
 
     def cluster_window(reader, records):
         calls.append(list(records))
-        return [NS(record_objs=[r]) for r in records]
+        return [NS(record_objs=list(records))]
 
     class Resolver:
         def __init__(self, group):
-            self.record = group.record_objs[0]
+            self.records = group.record_objs
             self.nocall = False
 
         def Resolve(self):
@@ -78,50 +107,56 @@ def mock_resolver(monkeypatch):
 
     class Writer:
         def WriteRecord(self, resolver):
-            r = resolver.record
-            self.vcf_writer.write(line(r.pos, r.end))
+            r = resolver.records[0]
+            self.vcf_writer.write(line(r.pos, r.end, "0|1|0|1", r.motif))
 
     monkeypatch.setattr(ensembletr, "recordcluster", NS(
-        RecordObj=lambda raw, *_: raw, RecordResolver=Resolver), raising=False)
+        RecordObj=lambda raw, *_: raw, RecordResolver=Resolver,
+        convert_type_to_idx={i: i for i in range(4)}), raising=False)
     monkeypatch.setattr(ensembletr, "vcfio", NS(
-        _has_intervening_bases=lambda start, end: start > end + 1,
         Readers=NS(_cluster_window=cluster_window), Writer=Writer), raising=False)
     return calls
 
 
-def test_regroup_uses_raw_records_without_methods_assignment(monkeypatch):
+class Reader:
+    samples = ["S"]
+
+    def __init__(self, records):
+        self.records = records
+
+    def __call__(self, region):
+        return iter(self.records)
+
+
+def test_raw_sources_exact_key_only_and_eh_anchor(monkeypatch):
     calls = mock_resolver(monkeypatch)
-    old = rows(line(10, 15), line(14, 18))
-    records = [source(3, 10, 15), source(1, 12, 16), source(2, 14, 18)]
-
-    class Reader:
-        samples = ["S"]
-
-        def __call__(self, region):
-            return iter(records)
-
-    # Different caller counts and METHODS from the baseline are accepted.
-    result = repair.repair_component(old, [(Reader(), 3)], ["S"], None, set())
-    assert calls == [records]
-    assert len(result) == 3
-    assert result == [line(r.pos, r.end) for r in records]
+    old = rows(line(10, 15), line(10, 15, "0|1|0|0"))
+    a, b = source(3, 10, 15), source(1, 10, 15, "TC", raw_pos=9)
+    nearby = [source(3, 10, 16), source(3, 11, 14), source(2, 10, 15, "AC"), source(3, 9, 15)]
+    result = repair.repair_component(old, [(Reader([a] + nearby), 3), (Reader([b]), 1)], ["S"], None, set())
+    assert calls == [[b, a]]
+    assert len(result) == 1 and repair.Row.parse(result[0]).key == old[0].key
 
 
-def test_no_source_records_retains_component(monkeypatch):
-    mock_resolver(monkeypatch)
-
-    class Reader:
-        samples = ["S"]
-
-        def __call__(self, region):
-            return iter(())
-
-    a, b = line(10, 15), line(14, 18)
+def test_missing_baseline_caller_source_retains_target(monkeypatch):
+    calls = mock_resolver(monkeypatch)
+    a, b = line(10, 15), line(10, 15, "0|1|0|0")
     out, audit = io.StringIO(), io.StringIO()
     repair.repair_records([a, b], out, audit, lambda old:
-        repair.repair_component(old, [(Reader(), 3)], ["S"], None, set()))
+        repair.repair_component(old, [(Reader([source(3, 10, 15), source(1, 10, 14)]), 3)], ["S"], None, set()))
+    assert not calls
     assert out.getvalue() == a + b
-    assert "no source records" in audit.getvalue()
+    assert "missing exact-key source" in audit.getvalue()
+
+
+def test_no_source_records_retains_target(monkeypatch):
+    mock_resolver(monkeypatch)
+    a, b = line(10, 15), line(10, 15, "0|1|0|0")
+    out, audit = io.StringIO(), io.StringIO()
+    repair.repair_records([a, b], out, audit, lambda old:
+        repair.repair_component(old, [(Reader([]), 3)], ["S"], None, set()))
+    assert out.getvalue() == a + b
+    assert "no exact-key source" in audit.getvalue()
 
 
 def test_counts_recomputed_from_gt():
@@ -138,4 +173,4 @@ def test_no_called_alleles_are_valid():
 
 def test_unsorted_baseline_fails():
     with pytest.raises(ValueError, match="sorted"):
-        list(repair.overlap_components([line(10, 15), line(9, 14)]))
+        list(repair.position_blocks([line(10, 15), line(9, 14)]))

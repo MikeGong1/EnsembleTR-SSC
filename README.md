@@ -14,7 +14,7 @@ Type `ensembletr --help`. You should see the help message appear.
 
 ## Usage
 
-### Overlap-only repair (preserve the original result)
+### Exact duplicate-locus repair (preserve the original result)
 
 Use the original, position-sorted EnsembleTR VCF as the baseline, together with the
 same indexed caller VCFs and FASTA that produced it.
@@ -25,18 +25,26 @@ EnsembleTR --baseline-vcf original.vcf.gz \
   --ref ref.fa --out overlap_repaired.vcf
 ```
 
-Only components of overlapping original REF spans are eligible (adjacent but
-non-overlapping records alone do not qualify). Non-overlapping data lines are
-copied verbatim, in the original sample order. Within each component, raw
-caller records are regrouped by the original-style compatible-motif rules
-using complete local windows, with at most one record per caller in each group.
+Only repeated locus identities (same CHROM, START, END and canonical RU) are
+eligible. Canonicalization compares rotations on both strands, ignores case,
+and retains literal IUPAC ambiguity codes rather than treating all compatible
+ambiguous motifs as identical. INFO coordinates must agree with the VCF REF
+span. REF/ALT strings and GT need not be identical between duplicate rows.
+Partial overlaps, different endpoints, different canonical motifs, and nearby
+records alone are not repair targets. All non-target data lines are copied
+verbatim, preserving sample and record order.
+
+For each duplicated identity, retrieve original caller records with the same
+effective coordinates and canonical motif (accounting for EH/adVNTR anchors).
+Do not absorb nearby records of a different identity into that target.
+Regroup these records with the existing original-style motif grouping and
+consensus resolver, retaining at most one record per caller in each group.
 No unique assignment to old METHODS slots, preservation of old groups, or
-decrease in the number of records is required. Each new group is resolved by
-the consensus algorithm, which skips groups without calls as in full regrouping.
-The region boundary is a scope guard: if an input record crosses it or a
-replacement would extend outside it, the original component is retained.
-Missing source records or processing errors are also reported without replacing
-the component. A tab-delimited `<out>.overlap_audit.tsv` records each outcome.
+mandatory decrease in record count is required. If a baseline caller has no
+matching source at the exact identity, retain the target rather than silently
+lose that caller's evidence. Processing errors or a replacement that changes
+the target identity also retain the original rows. The existing
+`<out>.overlap_audit.tsv` reports each duplicate target, including canonical RU.
 Neither the original VCF nor an existing output file is overwritten.
 Original downstream filtering is not reapplied automatically to regrouped rows.
 
