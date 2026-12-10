@@ -1,4 +1,4 @@
-"""Repair only duplicate locus identities in an existing EnsembleTR VCF."""
+"""Repair overlapping or adjacent compatible loci in an existing EnsembleTR VCF."""
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path

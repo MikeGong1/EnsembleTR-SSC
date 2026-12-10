@@ -1,75 +1,62 @@
-# EnsembleTR
+# EnsembleTR-SSC
 
-EnsembleTR is a tool for ensemble Tandem Repeat (TR) calling. It takes one or more VCF files with TR genotypes for a panel of samples and outputs a consensus set of genotypes.
+EnsembleTR-SSC is an SSC tandem repeat genotyping fork of [Gymrek Lab’s EnsembleTR v1.0.1](https://github.com/gymrek-lab/EnsembleTR/tree/v1.0.1). It combines TR caller VCFs into consensus genotypes.
 
+Changes for SSC include:
+
+- Compute `NCOPY` from the length of each allele selected by the final `GT`, divided by `PERIOD` and rounded to two decimal places.
+- Build the consensus reference allele from the FASTA and account for flanking sequence when aligning caller alleles.
+- Remove unused alternate alleles and remap genotype indices to the final `ALT` list.
+- Repair overlapping or directly adjacent baseline records with compatible repeat motifs using `--baseline-vcf`.
 
 ## Installation
 
-```
-pip install --upgrade pip
-pip install ensembletr
+From an active Python environment:
+
+```bash
+git clone --branch fix/adjacent-boundaries https://github.com/MikeGong1/EnsembleTR-SSC.git
+cd EnsembleTR-SSC
+python -m pip install -e .
+EnsembleTR-SSC --version
+EnsembleTR-SSC --help
 ```
 
-Type `ensembletr --help`. You should see the help message appear.
+The legacy `EnsembleTR` command runs the same implementation.
 
 ## Usage
 
-### Duplicate-locus repair (preserve the original result)
+### Repair overlapping or adjacent baseline loci
 
 Use the original, position-sorted EnsembleTR VCF as the baseline, together with the
 same indexed caller VCFs and FASTA that produced it.
 
 ```bash
-EnsembleTR --baseline-vcf original.vcf.gz \
+EnsembleTR-SSC --baseline-vcf original.vcf.gz \
   --vcfs gangstr.vcf.gz,hipstr.vcf.gz,eh.vcf.gz,advntr.vcf.gz \
   --ref ref.fa --out overlap_repaired.vcf
 ```
 
-Only records with identical CHROM, START and END and compatible RU are
-eligible. Motif matching calls the upstream v1.0.1 MotifEquality function,
-including rotations, reverse complements and IUPAC ambiguity codes. For
-example, AS matches AC or AG, but AC and AG remain incompatible. Groups
-are formed in baseline order using the first compatible group and its
-updated mutual motif, not transitive connected components. INFO coordinates
-must agree with the VCF REF span. REF/ALT strings and GT need not be identical.
-Partial overlaps, different endpoints, incompatible motifs, and nearby
-records alone are not repair targets. All non-target data lines are copied
-verbatim, preserving sample and record order.
-
-For each duplicate group, retrieve original caller records with identical
-effective coordinates (accounting for EH/adVNTR anchors) and a motif compatible
-with the group's mutual RU. An ambiguous source matching multiple groups is
-assigned to the first compatible group in baseline order, not reused.
-Do not absorb nearby records of a different identity into that target.
-Regroup these records with the existing original-style motif grouping and
-consensus resolver, retaining at most one record per caller in each group.
-No unique assignment to old METHODS slots, preservation of old groups, or
-mandatory decrease in record count is required. The set of callers in the
-baseline METHODS is not a condition for repair: resolve using the matching
-raw records, even when a baseline caller is absent or a new caller is present.
-If no matching raw records are found, retain the original rows. Processing
-errors or a replacement that changes the target identity also retain the
-original rows. The existing
-`<out>.overlap_audit.tsv` reports each duplicate target, including the mutual RU.
-Neither the original VCF nor an existing output file is overwritten.
-Original downstream filtering is not reapplied automatically to regrouped rows.
+The baseline must be position-sorted. On each chromosome, records that overlap
+or directly abut (zero intervening bases) are grouped by compatible repeat
+motifs using the upstream IUPAC-aware motif comparison. Groups of two or more
+records are eligible. The caller matching step prefers exact boundaries and
+requires mutually unique matches between callers. Non-target data lines are
+copied verbatim. The audit file `<out>.overlap_audit.tsv` records the outcome
+for each target group. Use a new output path.
 
 The other sequence and genotype fixes apply to newly resolved rows only. Original
 rows retain their original REF, ALT, GT, NCOPY and all other fields, even if a
 legacy field differs from the repaired convention. The output header documents
 this. Use the intended baseline (e.g. already corrected fields if available).
 
-### Explicit whole-genome regrouping
+### Generate a consensus from caller VCFs
 
-To run the full grouping algorithm on all inputs instead, opt in with
-`--full-regroup`:
+Omit `--baseline-vcf` to process the caller inputs directly.
 
-
+```bash
+EnsembleTR-SSC --vcfs gangstr.vcf.gz,hipstr.vcf.gz --ref ref.fa --out output.vcf
 ```
-EnsembleTR --full-regroup --out output.vcf
-           --ref ref.fa
-           --vcfs vcf1.vcf,vcf2.vcf,...
-```
+
 Required parameters:
 * **`--vcfs <file.vcf,[file2.vcf]>`** Comma separated list of input VCF files
 * **`--ref`** Refererence genome (.fa)

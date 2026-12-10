@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 
 """
-Tool to merge STR calls across multiple tools
-Work in progress
-
-# Usage
-EnsembleTR --out test.vcf --ref hg38.fa --vcfs ensembletr/ExampleData/advntr-chr20.vcf.gz,ensembletr/ExampleData/eh-chr20.vcf.gz,ensembletr/ExampleData/gangstr-chr20.vcf.gz,ensembletr/ExampleData/hipstr-chr20.vcf.gz
+Merge STR genotypes from multiple callers into a consensus VCF.
 """
 
 import argparse
@@ -62,7 +58,7 @@ def main(args):
 
 def getargs(): # pragma: no cover
     parser = argparse.ArgumentParser(
-        __doc__,
+        description=__doc__.strip(),
         formatter_class=utils.ArgumentDefaultsHelpFormatter
     )
     inout_group = parser.add_argument_group("Input/output")
