@@ -35,9 +35,17 @@ class RecordObj:
         self.cyvcf2_record = rec
         self.vcf_type = vcf_type
         self.hm_record = trh.HarmonizeRecord(vcf_type, rec)
-        self.pos = self.hm_record.pos
-        if vcf_type.name == 'advntr' or vcf_type.name == 'eh':
-            self.pos += 1 # AdVNTR call is 0-based, should change it to 1-based
+        # Closed, one-based span of the alleles used below. HipSTR may
+        # include flanks outside INFO/START and INFO/END in its full alleles.
+        self.pos = rec.POS
+        if vcf_type in (trh.VcfTypes.advntr, trh.VcfTypes.eh):
+            self.pos += 1
+        if vcf_type == trh.VcfTypes.eh:
+            self.end = rec.end
+            if self.end - self.pos + 1 != rec.INFO["RL"]:
+                raise ValueError(f"ExpansionHunter POS/END/RL disagree at {rec.CHROM}:{rec.POS}")
+        else:
+            self.end = self.pos + len(rec.REF) - 1
         self.motif = self.hm_record.motif
         self.prepend_seq = ''
         self.append_seq = ''
@@ -204,27 +212,19 @@ class RecordCluster:
         spanned by all records in the cluster.
         """
         self.first_pos = min([rec.pos for rec in self.record_objs])
-        self.last_end = max([rec.cyvcf2_record.end for rec in self.record_objs])
+        self.last_end = max(rec.end for rec in self.record_objs)
         self.motif = mutual_motif.upper()
 
         print(
             f"Analysing record cluster ranged in {self.record_objs[0].cyvcf2_record.CHROM}:{self.first_pos}-{self.last_end}.")
-        ref_record = ""
-        for rec in self.record_objs:
-            if rec.pos == self.first_pos:
-                ref_record = rec
+        self.reference_sequence = self.fasta[self.chrom][self.first_pos - 1:self.last_end].seq.upper()
+        if len(self.reference_sequence) != self.last_end - self.first_pos + 1:
+            raise ValueError(f"Incomplete FASTA interval {self.chrom}:{self.first_pos}-{self.last_end}")
         for rec in self.record_objs:
             self.vcf_types[convert_type_to_idx[rec.vcf_type]] = True
-            chrom = rec.cyvcf2_record.CHROM
-            if rec.pos > self.first_pos:
-                # Found a record that starts after
-                # Should prepend the record
-                rec.prepend_seq = self.fasta[chrom][self.first_pos - 1: rec.pos - 1].seq.upper()
-            if rec.cyvcf2_record.end < self.last_end:
-                # Found a record that ends before last end
-                # Should append the record
-                rec.append_seq = self.fasta[chrom][rec.cyvcf2_record.end-1 : self.last_end-1].seq.upper()
-
+            rec.reference_sequence = self.reference_sequence
+            rec.prepend_seq = self.reference_sequence[:rec.pos - self.first_pos]
+            rec.append_seq = self.reference_sequence[rec.end - self.first_pos + 1:]
 
     def GetRawCalls(self):
         r"""
@@ -326,8 +326,13 @@ class Allele:
         else:
             alleles = [ro.hm_record.full_alleles[0]] + ro.hm_record.full_alleles[1]
         allele_lengths = [ro.hm_record.ref_allele_length] + ro.hm_record.alt_allele_lengths
-        self.reference_sequence = ro.prepend_seq + alleles[0] + ro.append_seq
-        self.allele_sequence = ro.prepend_seq + alleles[al_idx] + ro.append_seq
+        self.reference_sequence = ro.reference_sequence
+        # A length-only EH allele with reference length supplies no evidence
+        # for a different sequence. Explicit sequence ALTs retain their bases.
+        if al_idx == 0 or (ro.vcf_type == trh.VcfTypes.eh and len(alleles[al_idx]) == ro.end - ro.pos + 1):
+            self.allele_sequence = self.reference_sequence
+        else:
+            self.allele_sequence = ro.prepend_seq + alleles[al_idx] + ro.append_seq
         self.allele_size = len(self.allele_sequence) - len(self.reference_sequence)
         self.allele_ncopy = round(allele_lengths[al_idx],2)
         self.reference_ncopy = round(ro.hm_record.ref_allele_length,2)
@@ -534,7 +539,7 @@ class RecordResolver:
         self.allele_support = {}
         self.resolution_method = {}
         self.empty_call = {}
-        self.ref = None
+        self.ref = self.record_cluster.reference_sequence
         self.alts = []
         self.sample_to_info = {} # sample -> GT, NCOPY
         self.nocall = False
@@ -563,42 +568,43 @@ class RecordResolver:
         return self.resolved
    
     def update(self):
-        # First update alleles list
-        for sample in self.resolved_prealleles:
-            for pa in self.resolved_prealleles[sample]:
-                if self.ref is None:
-                    self.ref = pa.reference_sequence
-                if pa.allele_sequence != self.ref and pa.allele_sequence != pa.reference_sequence:
-                    if pa.allele_sequence not in self.alts:
-                        if pa.allele_sequence != "":
-                            self.alts.append(pa.allele_sequence)
+        # Preserve first-seen ALT order, but only emit alleles used by a called GT.
+        used = {}
+        for sample, pair in self.resolved_prealleles.items():
+            self.empty_call[sample] = any(pa.al_idx != 0 and pa.allele_sequence == "" for pa in pair)
+            for pa in pair:
+                seq = pa.allele_sequence
+                if pa.al_idx != 0 and seq and seq != self.ref:
+                    used[seq] = used.get(seq, False) or not self.empty_call[sample]
+        self.alts = [seq for seq, called in used.items() if called]
 
-        if self.ref is None:
-            self.nocall = True 
+        if not any(self.resolved_prealleles.values()):
+            self.nocall = True
+        # Use the same REF/ALT table as GT, including any flanking bases.
+        period = len(self.record_cluster.motif)
+        ncopy_by_gt = [str(round(len(seq) / period, 2)) for seq in [self.ref] + self.alts]
+
         # Now update other info. need all alts for this
         for sample in self.resolved_prealleles:
-            self.empty_call[sample] = False
             self.sample_to_info[sample] = {}
             GT_list = []
             GB_list = []
             NCOPY_list = []
             Expanded = []
-            for pa in self.resolved_prealleles[sample]:
+            pair = self.resolved_prealleles[sample] if not self.empty_call[sample] else ()
+            for pa in pair:
                 if pa.exp_flag:
                     Expanded.append("1")
                 else:
                     Expanded.append("0")
                 if pa.al_idx != 0 and pa.allele_sequence != self.ref:
-                    if pa.allele_sequence == "":
-                        self.empty_call[sample] = True
-                        break
-                    GT_list.append(str(self.alts.index(pa.allele_sequence) + 1))
+                    allele_index = self.alts.index(pa.allele_sequence) + 1
                     GB_list.append(str(len(pa.allele_sequence) - len(self.ref)))
-                    NCOPY_list.append(str(pa.allele_ncopy))
                 else:
-                    GT_list.append('0')
+                    allele_index = 0
                     GB_list.append('0')
-                    NCOPY_list.append(str(pa.reference_ncopy))
+                GT_list.append(str(allele_index))
+                NCOPY_list.append(ncopy_by_gt[allele_index])
             if len(GT_list) == 0 or self.empty_call[sample]:
                 GT_list = ['.']
                 NCOPY_list = ['.']

@@ -9,6 +9,9 @@ from . import utils as ensembleutils
 import trtools.utils.mergeutils as mergeutils
 import trtools.utils.tr_harmonizer as trh
 import cyvcf2
+import heapq
+import itertools
+from collections import defaultdict
 
 from . import recordcluster as recordcluster
 
@@ -47,6 +50,11 @@ class VCFWrapper:
     def __init__(self, reader, vcftype):
         self.vcfreader = reader
         self.vcftype = vcftype
+
+def _has_intervening_bases(start, end):
+    """Closed, one-based intervals may touch without sharing a base."""
+    return start > end + 1
+
 
 class Readers:
     """
@@ -115,6 +123,85 @@ class Readers:
         self.cur_range_chrom, self.cur_range_start_pos, self.cur_range_end_pos = \
             self.getCurrentRange()
         self.is_overlap_min = self.getOverlapMinRecords()
+
+    def clusters(self):
+        """Buffer one connected interval before assigning records to clusters."""
+        contigs = dict.fromkeys(chrom for wrapper in self.vcfwrappers
+                                for chrom in utils.GetContigs(wrapper.vcfreader))
+        rank = {chrom: i for i, chrom in enumerate(contigs)}
+
+        def stream(first, wrapper):
+            previous = (-1, -1)
+            samples = wrapper.vcfreader.samples
+            first_records = () if first is None else (first.vcfrecord,)
+            for record in itertools.chain(first_records, wrapper.vcfreader):
+                key = (rank[record.CHROM], record.POS)
+                if key < previous:
+                    raise ValueError("VCFs must be sorted in a common contig order")
+                previous = key
+                yield key, recordcluster.RecordObj(record, wrapper.vcftype, samples)
+
+        window = []
+        chrom = None
+        end = -1
+        streams = (stream(first, wrapper) for first, wrapper in
+                   zip(self.current_tr_records, self.vcfwrappers))
+        for (_, pos), record in heapq.merge(*streams, key=lambda item: item[0]):
+            if window and (record.cyvcf2_record.CHROM != chrom or _has_intervening_bases(pos, end)):
+                yield from self._cluster_window(window)
+                window = []
+                end = -1
+            chrom = record.cyvcf2_record.CHROM
+            end = max(end, record.end)
+            window.append(record)
+        if window:
+            yield from self._cluster_window(window)
+
+    def _cluster_window(self, window):
+        """Group compatible motifs using exact-first mutual-unique matching.
+
+        Records must overlap or touch (0bp gap) pairwise, belong to distinct
+        callers, and have compatible motifs. Exact interval matches take
+        precedence; ambiguous competing records remain separate.
+        """
+        candidates = defaultdict(list)
+        for i, left in enumerate(window):
+            for j in range(i + 1, len(window)):
+                right = window[j]
+                if left.vcf_type == right.vcf_type:
+                    continue
+                if _has_intervening_bases(max(left.pos, right.pos), min(left.end, right.end)):
+                    continue
+                if not ensembleutils.MotifEquality(left.motif, right.motif)[0]:
+                    continue
+                exact = (left.pos, left.end) == (right.pos, right.end)
+                candidates[i, right.vcf_type].append((exact, j))
+                candidates[j, left.vcf_type].append((exact, i))
+
+        choices = set()
+        for (i, _), options in candidates.items():
+            best = [j for exact, j in options if exact] or [j for _, j in options]
+            if len(best) == 1:
+                choices.add((i, best[0]))
+
+        groups = []
+        for i, record in sorted(enumerate(window), key=lambda x: (x[1].pos, x[0])):
+            compatible = []
+            for group, members in groups:
+                if all((i, j) in choices and (j, i) in choices for j in members):
+                    equal, motif = ensembleutils.MotifEquality(record.motif, group.motif)
+                    if equal:
+                        compatible.append((group, members, motif))
+            if len(compatible) == 1:
+                group, members, motif = compatible[0]
+                group.AppendRecordObject(record, motif)
+                members.append(i)
+            else:
+                group = recordcluster.RecordCluster([record], self.ref_genome, record.motif, self.samples)
+                groups.append((group, [i]))
+        for group, _ in groups:
+            yield group
+
 
     def areChromsValid(self):
         r"""
@@ -311,7 +398,7 @@ class Writer:
         self.vcf_writer.write('##INFO=<ID=METHODS,Number=1,Type=String,Description="Methods that attempted to genotype this locus (AdVNTR, EH, HipSTR, GangSTR)">\n')
         self.vcf_writer.write('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n')
         self.vcf_writer.write('##FORMAT=<ID=GB,Number=1,Type=String,Description="Base pair difference from ref allele">\n')
-        self.vcf_writer.write('##FORMAT=<ID=NCOPY,Number=1,Type=String,Description="Copy Number">\n')
+        self.vcf_writer.write('##FORMAT=<ID=NCOPY,Number=1,Type=String,Description="Length of each GT-selected consensus allele divided by PERIOD, rounded to two decimals">\n')
         self.vcf_writer.write('##FORMAT=<ID=EXP,Number=1,Type=String,Description="1 if consensus allele was expanded">\n')
         self.vcf_writer.write('##FORMAT=<ID=SCORE,Number=1,Type=Float,Description="Score of the consensus call based on gentoypes">\n')
         self.vcf_writer.write('##FORMAT=<ID=GTS,Number=1,Type=String,Description="Method(s) that support the consensus call (AdVNTR, EH, HipSTR, GangSTR)">\n')

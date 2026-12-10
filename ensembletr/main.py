@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 
 """
-Tool to merge STR calls across multiple tools
-Work in progress
-
-# Usage
-EnsembleTR --out test.vcf --ref hg38.fa --vcfs ensembletr/ExampleData/advntr-chr20.vcf.gz,ensembletr/ExampleData/eh-chr20.vcf.gz,ensembletr/ExampleData/gangstr-chr20.vcf.gz,ensembletr/ExampleData/hipstr-chr20.vcf.gz
+Merge STR genotypes from multiple callers into a consensus VCF.
 """
 
 import argparse
@@ -32,6 +28,13 @@ def main(args):
         utils.common.WARNING("Error: --out must end with '.vcf'")
         return 1
 
+    if args.baseline_vcf:
+        if args.exclude_single or args.end_after != -1:
+            raise ValueError("--exclude-single/--end-after cannot be used with --baseline-vcf")
+        from . import overlap_repair
+        with Fasta(args.ref) as ref_genome:
+            return overlap_repair.run(args, ref_genome)
+
     ref_genome = Fasta(args.ref)
     readers = vcfio.Readers(args.vcfs.split(","), ref_genome)
     writer = vcfio.Writer(args.out, readers.samples, " ".join(sys.argv))
@@ -55,7 +58,7 @@ def main(args):
 
 def getargs(): # pragma: no cover
     parser = argparse.ArgumentParser(
-        __doc__,
+        description=__doc__.strip(),
         formatter_class=utils.ArgumentDefaultsHelpFormatter
     )
     inout_group = parser.add_argument_group("Input/output")
@@ -63,6 +66,7 @@ def getargs(): # pragma: no cover
                         required=True)
     inout_group.add_argument("--out", help="Output merged VCF file", type=str, required= True)
     inout_group.add_argument("--ref", help="Reference genome .fa file", type=str, required=True)
+    inout_group.add_argument("--baseline-vcf", help="Original sorted EnsembleTR VCF; repair overlapping or adjacent (0bp gap) compatible-RU loci only", default=None)
     filter_group = parser.add_argument_group("Filtering")
     debug_group = parser.add_argument_group("Debug")
     debug_group.add_argument("--end-after", help="Only process the first N records", type=int, default=-1)
