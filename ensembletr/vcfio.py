@@ -11,6 +11,7 @@ import trtools.utils.tr_harmonizer as trh
 import cyvcf2
 import heapq
 import itertools
+from collections import defaultdict
 
 from . import recordcluster as recordcluster
 
@@ -157,26 +158,47 @@ class Readers:
             yield from self._cluster_window(window)
 
     def _cluster_window(self, window):
-        """Group compatible motifs within a fully buffered local window.
+        """Group compatible motifs using exact-first mutual-unique matching.
 
-        Like the original grouping, a common motif is sufficient inside the
-        window; records need not match pairwise. Each record is used once and
-        each group accepts at most one record per caller, as required by the
-        consensus resolver. Competing records follow genomic order.
+        Records must overlap or touch (0bp gap) pairwise, belong to distinct
+        callers, and have compatible motifs. Exact interval matches take
+        precedence; ambiguous competing records remain separate.
         """
-        groups = []
-        for record in sorted(window, key=lambda record: record.pos):
-            for group, callers in groups:
-                if record.vcf_type in callers:
+        candidates = defaultdict(list)
+        for i, left in enumerate(window):
+            for j in range(i + 1, len(window)):
+                right = window[j]
+                if left.vcf_type == right.vcf_type:
                     continue
-                equal, motif = ensembleutils.MotifEquality(record.motif, group.motif)
-                if equal:
-                    group.AppendRecordObject(record, motif)
-                    callers.add(record.vcf_type)
-                    break
+                if _has_intervening_bases(max(left.pos, right.pos), min(left.end, right.end)):
+                    continue
+                if not ensembleutils.MotifEquality(left.motif, right.motif)[0]:
+                    continue
+                exact = (left.pos, left.end) == (right.pos, right.end)
+                candidates[i, right.vcf_type].append((exact, j))
+                candidates[j, left.vcf_type].append((exact, i))
+
+        choices = set()
+        for (i, _), options in candidates.items():
+            best = [j for exact, j in options if exact] or [j for _, j in options]
+            if len(best) == 1:
+                choices.add((i, best[0]))
+
+        groups = []
+        for i, record in sorted(enumerate(window), key=lambda x: (x[1].pos, x[0])):
+            compatible = []
+            for group, members in groups:
+                if all((i, j) in choices and (j, i) in choices for j in members):
+                    equal, motif = ensembleutils.MotifEquality(record.motif, group.motif)
+                    if equal:
+                        compatible.append((group, members, motif))
+            if len(compatible) == 1:
+                group, members, motif = compatible[0]
+                group.AppendRecordObject(record, motif)
+                members.append(i)
             else:
                 group = recordcluster.RecordCluster([record], self.ref_genome, record.motif, self.samples)
-                groups.append((group, {record.vcf_type}))
+                groups.append((group, [i]))
         for group, _ in groups:
             yield group
 

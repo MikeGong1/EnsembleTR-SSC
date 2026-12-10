@@ -60,9 +60,9 @@ class Row:
         return self.chrom, start, end, motif
 
 
-def position_blocks(lines):
-    """Buffer only rows with the same chromosome and POS, preserving row order."""
-    group, chrom, previous = [], None, -1
+def interval_blocks(lines):
+    """Buffer connected overlapping or adjacent (0bp gap) baseline rows."""
+    block, chrom, prev_pos, block_end = [], None, -1, -1
     seen = set()
     for line in lines:
         row = Row.parse(line)
@@ -70,20 +70,22 @@ def position_blocks(lines):
             if row.chrom in seen:
                 raise ValueError("Baseline chromosomes are not contiguous")
             seen.add(row.chrom)
-            previous = -1
-        if row.pos < previous:
+            prev_pos = -1
+        if row.pos < prev_pos:
             raise ValueError("Baseline VCF is not position sorted")
-        if group and (row.chrom != chrom or row.pos != previous):
-            yield group
-            group = []
-        chrom, previous = row.chrom, row.pos
-        group.append(row)
-    if group:
-        yield group
+        if block and (row.chrom != chrom or row.pos > block_end + 1):
+            yield block
+            block = []
+            block_end = -1
+        chrom, prev_pos = row.chrom, row.pos
+        block_end = max(block_end, row.end)
+        block.append(row)
+    if block:
+        yield block
 
 
 def motif_groups(block):
-    """First-fit grouping at identical coordinates, using the official mutual RU.
+    """First-fit grouping of overlapping/adjacent (0bp gap) compatible motifs.
 
     Compatibility with an ambiguous motif is not transitive: do not use
     connected components that would merge incompatible concrete motifs.
@@ -93,53 +95,59 @@ def motif_groups(block):
         key = row.key
         if key is None:
             continue
-        coords, motif = key[:3], key[3]
-        for j, (group_coords, group_motif, indices) in enumerate(groups):
-            if coords != group_coords:
+        chrom, start, end, motif = key
+        for j, (g_chrom, g_start, g_end, g_motif, indices) in enumerate(groups):
+            if chrom != g_chrom:
                 continue
-            equal, mutual = motif_match(motif, group_motif)
+            if not any(max(start, block[k].pos) <= min(end, block[k].end) + 1 for k in indices):
+                continue
+            equal, mutual = motif_match(motif, g_motif)
             if equal:
                 indices.append(i)
-                groups[j] = (coords, mutual, indices)
+                groups[j] = (g_chrom, min(g_start, start), max(g_end, end), mutual, indices)
                 break
         else:
-            groups.append((coords, motif, [i]))
+            groups.append((chrom, start, end, motif, [i]))
     return groups
 
 
 def repair_records(lines, output, audit, repair):
-    """Repair identical-coordinate compatible motifs; preserve non-target rows."""
+    """Repair overlapping/adjacent compatible motifs; preserve non-target rows."""
     audit.write("CHROM\tSTART\tEND\tRU\tOLD_N\tNEW_N\tSTATUS\tREASON\n")
-    for block in position_blocks(lines):
+    for block in interval_blocks(lines):
         groups = motif_groups(block)
         replacements = {}
-        for j, (coords, motif, indices) in enumerate(groups):
+        for j, (chrom, start, end, motif, indices) in enumerate(groups):
             if len(indices) < 2:
                 continue
             old = [block[i] for i in indices]
-            chrom, start, end = coords
             # First-fit allocation also applies to ambiguous raw source motifs:
-            # do not reuse a source in multiple targets at the same coordinates.
-            earlier = tuple(m for c, m, _ in groups[:j] if c == coords)
+            # do not reuse a source in multiple overlapping/adjacent targets.
+            earlier = tuple(m for _, s, e, m, _ in groups[:j]
+                            if max(start, s) <= min(end, e) + 1)
             try:
                 new = [Row.parse(line) for line in repair(old, motif, earlier)]
-                if any(r.key is None or r.key[:3] != coords
+                if any(r.key is None or r.chrom != chrom
+                       or r.pos > end + 1 or r.end < start - 1
                        or not motif_match(r.key[3], motif)[0] for r in new):
-                    raise Unresolved("replacement changes the target locus identity")
+                    raise Unresolved("replacement leaves the target interval or motif")
                 if [r.line for r in new] == [r.line for r in old]:
                     status, reason = "retained", "regrouped records identical to baseline"
                 else:
-                    status, reason = "repaired", "duplicate locus regrouped"
-                    replacements[indices[0]] = [r.line for r in new]
+                    status, reason = "repaired", "overlapping/adjacent locus regrouped"
+                    replacements[indices[0]] = new
                     for i in indices[1:]:
                         replacements[i] = []
-            except (ValueError, TypeError, KeyError, IndexError, SystemExit) as exc:
+            except (Unresolved, ValueError, SystemExit) as exc:
                 new = old
                 status, reason = "retained", str(exc) or type(exc).__name__
             reason = " ".join(reason.split())
             audit.write(f"{chrom}\t{start}\t{end}\t{motif}\t{len(old)}\t{len(new)}\t{status}\t{reason}\n")
+        emitted = []
         for i, row in enumerate(block):
-            output.writelines(replacements.get(i, [row.line]))
+            emitted.extend(replacements.get(i, [row]))
+        emitted.sort(key=lambda r: r.pos)
+        output.writelines(r.line for r in emitted)
 
 
 def add_counts(line, count_fields, sample_count):
@@ -174,20 +182,21 @@ def add_counts(line, count_fields, sample_count):
 def repair_component(old, readers, samples, fasta, count_fields, motif, earlier=()):
     from . import recordcluster, vcfio
 
-    chrom, start, end = old[0].key[:3]
+    chrom = old[0].chrom
+    min_start = min(r.pos for r in old)
+    max_end = max(r.end for r in old)
     records = []
     for reader, vcftype in readers:
-        for raw in reader(f"{chrom}:{max(1, start - 1)}-{end + 1}"):
-            # EH/adVNTR may have a preceding anchor; other nearby loci are not targets.
-            if raw.CHROM != chrom or raw.POS not in (start - 1, start):
+        for raw in reader(f"{chrom}:{max(1, min_start - 1)}-{max_end + 1}"):
+            if raw.CHROM != chrom:
                 continue
             r = recordcluster.RecordObj(raw, vcftype, reader.samples)
-            if ((r.pos, r.end) == (start, end)
+            if (any(max(r.pos, o.pos) <= min(r.end, o.end) + 1 for o in old)
                     and motif_match(r.motif, motif)[0]
                     and not any(motif_match(r.motif, previous)[0] for previous in earlier)):
                 records.append(r)
     if not records:
-        raise Unresolved("no exact-key source records")
+        raise Unresolved("no matching source records")
     records.sort(key=lambda r: r.cyvcf2_record.POS)
     reader = SimpleNamespace(samples=samples, ref_genome=fasta)
     result = []
@@ -248,7 +257,7 @@ def run(args, fasta):
                 data_tmp, audit_tmp = Path(tmp) / "result.vcf", Path(tmp) / "audit.tsv"
                 with data_tmp.open("w", encoding="utf-8", newline="") as output, audit_tmp.open("w", encoding="utf-8", newline="") as log:
                     output.writelines(header)
-                    output.write('##EnsembleTR_overlap_repair="Identical CHROM/START/END and IUPAC-compatible RU only; unchanged data lines retained; new NCOPY is GT-selected length/PERIOD"\n')
+                    output.write('##EnsembleTR_overlap_repair="Overlapping or adjacent (0bp gap) IUPAC-compatible RU using exact-first mutual-unique grouping; unchanged data lines retained; new NCOPY is GT-selected length/PERIOD"\n')
                     output.write(line)
                     repair_records(source, output, log,
                                    lambda old, motif, earlier: repair_component(old, readers, samples, fasta, count_fields, motif, earlier))

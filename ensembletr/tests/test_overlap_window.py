@@ -1,4 +1,4 @@
-"""Regression cases for original-style grouping in complete local windows."""
+"""Regression cases for exact-first mutual-unique grouping with 0bp-adjacent boundaries."""
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 from ensembletr import vcfio
@@ -54,25 +54,25 @@ def test_neighbor_does_not_hide_compatible_locus():
                      ('E', 10, 18, 'GA')], stream=True) == [(0,), (1, 2)]
 
 
-def test_competing_records_follow_genomic_order():
+def test_competing_records_without_exact_match_stay_separate():
     assert clusters([('G', 4, 14, 'AG'), ('G', 6, 16, 'AG'),
-                     ('E', 5, 15, 'AG')]) == [(0, 2), (1,)]
+                     ('E', 5, 15, 'AG')]) == [(0,), (2,), (1,)]
 
 
-def test_exact_interval_does_not_override_original_grouping():
+def test_exact_interval_takes_precedence():
     assert clusters([('G', 4, 14, 'AG'), ('G', 6, 16, 'AG'),
-                     ('E', 6, 16, 'AG')]) == [(0, 2), (1,)]
+                     ('E', 6, 16, 'AG')]) == [(0,), (1, 2)]
 
 
-def test_iupac_and_same_motif_bridge():
+def test_iupac_and_pairwise_overlap():
     assert clusters([('G', 2, 5, 'CCG'), ('E', 4, 9, 'NGC'),
-                     ('H', 8, 13, 'CCG')]) == [(0, 1, 2)]
+                     ('H', 8, 13, 'CCG')]) == [(0, 1), (2,)]
     assert clusters([('G', 2, 5, 'CCG'), ('E', 3, 5, 'NGC')]) == [(0, 1)]
 
 
-def test_different_motif_can_bridge_window():
+def test_different_motif_does_not_bridge_non_overlapping():
     assert clusters([('H', 2, 30, 'AT'), ('G', 3, 6, 'AG'),
-                     ('E', 24, 29, 'AG')], stream=True) == [(0,), (1, 2)]
+                     ('E', 24, 29, 'AG')], stream=True) == [(0,), (1,), (2,)]
 
 
 def test_adjacent_and_separate_windows():
@@ -86,19 +86,12 @@ def test_adjacent_and_separate_windows():
                     stream=True) == [(0,), (1,)]
 
 
-def test_eh_anchor_can_put_one_base_gap_in_same_window():
+def test_one_base_gap_not_merged_even_with_eh_anchor():
     assert clusters([('G', 22, 55, 'AC'), ('E', 57, 67, 'CA')],
-                    stream=True) == [(0, 1)]
-
-
-def test_multiple_callers_and_same_caller_records():
-    assert clusters([('G', 2, 5, 'AC'), ('E', 6, 9, 'AC'),
-                     ('G', 10, 12, 'AC')]) == [(0, 1), (2,)]
-    assert clusters([('G', 2, 5, 'AC'), ('E', 6, 9, 'AC'),
-                     ('H', 10, 12, 'AC')]) == [(0, 1, 2)]
+                    stream=True) == [(0,), (1,)]
 
 
 def test_chr2_competing_gangstr_example():
     assert clusters([('H', 536, 556, 'AG'), ('G', 536, 551, 'AG'),
                      ('E', 553, 564, 'AG'), ('G', 553, 564, 'AG')],
-                    stream=True) == [(0, 1, 2), (3,)]
+                    stream=True) == [(0, 2), (1,), (3,)]

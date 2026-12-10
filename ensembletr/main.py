@@ -5,7 +5,7 @@ Tool to merge STR calls across multiple tools
 Work in progress
 
 # Usage
-EnsembleTR --full-regroup --out test.vcf --ref hg38.fa --vcfs ensembletr/ExampleData/advntr-chr20.vcf.gz,ensembletr/ExampleData/eh-chr20.vcf.gz,ensembletr/ExampleData/gangstr-chr20.vcf.gz,ensembletr/ExampleData/hipstr-chr20.vcf.gz
+EnsembleTR --out test.vcf --ref hg38.fa --vcfs ensembletr/ExampleData/advntr-chr20.vcf.gz,ensembletr/ExampleData/eh-chr20.vcf.gz,ensembletr/ExampleData/gangstr-chr20.vcf.gz,ensembletr/ExampleData/hipstr-chr20.vcf.gz
 """
 
 import argparse
@@ -44,13 +44,17 @@ def main(args):
     writer = vcfio.Writer(args.out, readers.samples, " ".join(sys.argv))
 
     recnum = 0
-    for rc in readers.clusters():
-        num_vcfs = len([i for i in rc.vcf_types if i == True])
-        if not (num_vcfs == 1 and args.exclude_single):
-            recresolver = recordcluster.RecordResolver(rc)
-            if recresolver.Resolve():
-                writer.WriteRecord(recresolver)
-        recnum += 1
+    while not readers.done:
+        rc_list = readers.getMergableCalls().RecordClusters
+        rc_list.sort(key=lambda x: x.first_pos)
+        for rc in rc_list:
+            num_vcfs = len([i for i in rc.vcf_types if i == True])
+            if not (num_vcfs == 1 and args.exclude_single):
+                recresolver = recordcluster.RecordResolver(rc)
+                if recresolver.Resolve():
+                    writer.WriteRecord(recresolver)
+            recnum += 1
+            readers.goToNext(rc.vcf_types)
         if args.end_after != -1 and recnum >= args.end_after:
             break
     writer.Close()
@@ -66,9 +70,7 @@ def getargs(): # pragma: no cover
                         required=True)
     inout_group.add_argument("--out", help="Output merged VCF file", type=str, required= True)
     inout_group.add_argument("--ref", help="Reference genome .fa file", type=str, required=True)
-    mode = inout_group.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--baseline-vcf", help="Original sorted EnsembleTR VCF; repair identical CHROM/START/END with compatible RU only")
-    mode.add_argument("--full-regroup", action="store_true", help="Explicitly allow de novo grouping of all caller records")
+    inout_group.add_argument("--baseline-vcf", help="Original sorted EnsembleTR VCF; repair overlapping or adjacent (0bp gap) compatible-RU loci only", default=None)
     filter_group = parser.add_argument_group("Filtering")
     debug_group = parser.add_argument_group("Debug")
     debug_group.add_argument("--end-after", help="Only process the first N records", type=int, default=-1)
